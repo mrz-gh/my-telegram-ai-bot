@@ -30,7 +30,7 @@ from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, Messa
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 # --- Bot Version ---
-BOT_VERSION = os.getenv("BOT_VERSION", "v1.3.1")
+BOT_VERSION = os.getenv("BOT_VERSION", "v1.3.2")
 
 # --- 1. Dummy HTTP Server for Render Port Check ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -407,6 +407,31 @@ class CodexChat:
         workspace.mkdir(exist_ok=True)
         return workspace
 
+    def session_model(self) -> Optional[str]:
+        """Read the latest turn's model from this bot's Codex session only."""
+        if not self.home or not self.session_id:
+            return None
+        sessions = Path(self.home.name) / ".codex" / "sessions"
+        model = None
+        try:
+            for path in sessions.rglob("rollout-*.jsonl"):
+                if not path.name.endswith(f"-{self.session_id}.jsonl"):
+                    continue
+                with path.open(encoding="utf-8") as records:
+                    for line in records:
+                        if "turn_context" not in line:
+                            continue
+                        try:
+                            record = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if record.get("type") == "turn_context":
+                            model = record.get("payload", {}).get("model")
+                break
+        except OSError:
+            return None
+        return model if isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,128}", model) else None
+
     async def query(self, prompt: str) -> str:
         try:
             workspace = self.prepare_home()
@@ -487,6 +512,16 @@ async def codex_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     command, _, prompt = MODE_BUTTONS.get(text, text).partition(" ")
     command = command.split("@")[0].lower()
     async with codex_chat.lock:
+        if command == "/model":
+            model = await asyncio.to_thread(codex_chat.session_model)
+            if model:
+                message = f"Last Codex model: {model}"
+            elif codex_chat.session_id:
+                message = "Codex did not record a model name for this session."
+            else:
+                message = "Send a Codex message first, then use /model."
+            await update.message.reply_text(message, reply_markup=MODE_KEYBOARD)
+            return
         if command == "/openrouter":
             codex_chat.enabled = False
             await update.message.reply_text("OpenRouter mode. Send your next message.", reply_markup=MODE_KEYBOARD)
@@ -518,7 +553,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     keyboard = mode_keyboard(update)
-    mode_hint = "Tap a mode below to switch. Use /new for a fresh Codex chat.\n\n" if keyboard else ""
+    mode_hint = "Tap a mode below to switch. Use /model to see the last Codex model or /new for a fresh chat.\n\n" if keyboard else ""
     await update.message.reply_text(
         f"👋 **Bot connected!** [Bot `{BOT_VERSION}`]\n\n"
         "Send me any prompt to begin. Multi-part prompts are buffered until all parts arrive.\n\n"
@@ -562,6 +597,6 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("restart", restart))
     app.add_handler(CommandHandler("reset", restart))
-    app.add_handler(CommandHandler(["codex", "openrouter", "new"], codex_command))
+    app.add_handler(CommandHandler(["codex", "openrouter", "new", "model"], codex_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.run_polling()
