@@ -19,8 +19,8 @@ class KeyringBackupError(Exception):
 class KeyringBackup:
     def __init__(self, directory: Path):
         self.directory = directory
-        self.url = os.getenv("AGY_DATABASE_URL")
-        key = os.getenv("AGY_BACKUP_KEY")
+        self.url = os.getenv("AGY_DATABASE_URL", "").strip()
+        key = os.getenv("AGY_BACKUP_KEY", "").strip()
         if bool(self.url) != bool(key):
             raise KeyringBackupError("Set both AGY_DATABASE_URL and AGY_BACKUP_KEY on Render.")
         try:
@@ -63,8 +63,26 @@ class KeyringBackup:
             self.password = state["password"]
             self.previous = row[0]
             self.saved = payload
-        except (InvalidToken, ValueError, TypeError, KeyError, AttributeError, OSError, psycopg.Error):
-            raise KeyringBackupError("Could not restore the Google login. Check the database and original backup key.") from None
+        except psycopg.Error as exc:
+            # Never include the raw exception or connection URL in Telegram.
+            detail = str(exc).lower()
+            if exc.sqlstate == "28P01" or "password authentication failed" in detail:
+                message = "Neon rejected the login. Copy a fresh connection string into AGY_DATABASE_URL."
+            elif exc.sqlstate == "42501" or "permission denied" in detail:
+                message = "Neon denied access to the backup table. Check the database role and its permissions."
+            elif "certificate" in detail or "ssl" in detail or "channel binding" in detail:
+                message = "Neon TLS verification failed. Check the hostname and connection settings."
+            elif "timeout" in detail or "timed out" in detail:
+                message = "Neon connection timed out. Try /agylogin again after the database wakes up."
+            elif "invalid" in detail or "missing" in detail or "could not translate host" in detail:
+                message = "Check AGY_DATABASE_URL. Paste only the complete PostgreSQL URL from Neon Connect."
+            else:
+                message = "Could not access the Neon backup database. Check AGY_DATABASE_URL and the project status."
+            raise KeyringBackupError(message) from None
+        except InvalidToken:
+            raise KeyringBackupError("A backup exists, but it cannot be decrypted. Restore the original AGY_BACKUP_KEY.") from None
+        except (ValueError, TypeError, KeyError, AttributeError, OSError):
+            raise KeyringBackupError("The saved keyring could not be restored. Check the backup and local storage.") from None
 
     def save(self):
         if not self.cipher:
