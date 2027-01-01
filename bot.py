@@ -25,12 +25,12 @@ import asyncio
 import threading
 from typing import Dict, Optional
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from telegram import Update
+from telegram import ReplyKeyboardMarkup, Update
 from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, filters
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 # --- Bot Version ---
-BOT_VERSION = os.getenv("BOT_VERSION", "v1.3.0")
+BOT_VERSION = os.getenv("BOT_VERSION", "v1.3.1")
 
 # --- 1. Dummy HTTP Server for Render Port Check ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -167,7 +167,9 @@ class MessageAggregator:
 
                 if len(buf.raw_chunks) == 1:
                     try:
-                        buf.status_msg = await update.message.reply_text("Thinking...")
+                        buf.status_msg = await update.message.reply_text(
+                            "Thinking...", reply_markup=mode_keyboard(update)
+                        )
                     except Exception:
                         pass
                 else:
@@ -462,6 +464,10 @@ class CodexChat:
 
 
 codex_chat = CodexChat()
+MODE_BUTTONS = {"🤖 Codex": "/codex", "🌐 OpenRouter": "/openrouter"}
+MODE_KEYBOARD = ReplyKeyboardMarkup(
+    [list(MODE_BUTTONS)], resize_keyboard=True, is_persistent=True
+)
 
 
 def is_codex_owner(update: Update) -> bool:
@@ -469,28 +475,35 @@ def is_codex_owner(update: Update) -> bool:
             and update.effective_chat.type == "private")
 
 
+def mode_keyboard(update: Update):
+    return MODE_KEYBOARD if is_codex_owner(update) else None
+
+
 async def codex_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_codex_owner(update):
         await update.message.reply_text("Codex requires a private chat and a matching ALLOWED_USER_ID.")
         return
-    command, _, prompt = update.message.text.partition(" ")
+    text = update.message.text.strip()
+    command, _, prompt = MODE_BUTTONS.get(text, text).partition(" ")
     command = command.split("@")[0].lower()
     async with codex_chat.lock:
         if command == "/openrouter":
             codex_chat.enabled = False
-            await update.message.reply_text("OpenRouter mode. Send /codex to switch back.")
+            await update.message.reply_text("OpenRouter mode. Send your next message.", reply_markup=MODE_KEYBOARD)
             return
         codex_chat.enabled = True
         if command == "/new":
             codex_chat.session_id = None
         if not prompt.strip():
-            await update.message.reply_text("Codex mode. Send a message, /new for a fresh chat, or /openrouter to switch back.")
+            await update.message.reply_text(
+                "Codex mode. Send a message or use /new for a fresh chat.", reply_markup=MODE_KEYBOARD
+            )
             return
         context.application.create_task(send_codex_reply(update, prompt.strip()), update=update)
 
 
 async def send_codex_reply(update: Update, prompt: str):
-    status = await update.message.reply_text("Codex is thinking...")
+    status = await update.message.reply_text("Codex is thinking...", reply_markup=MODE_KEYBOARD)
     async with codex_chat.lock:
         reply = await codex_chat.query(prompt)
     await deliver_reply(update, status, reply)
@@ -504,12 +517,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"⛔ Unauthorized. Your User ID is: `{user_id}`", parse_mode="Markdown")
         return
 
+    keyboard = mode_keyboard(update)
+    mode_hint = "Tap a mode below to switch. Use /new for a fresh Codex chat.\n\n" if keyboard else ""
     await update.message.reply_text(
         f"👋 **Bot connected!** [Bot `{BOT_VERSION}`]\n\n"
         "Send me any prompt to begin. Multi-part prompts are buffered until all parts arrive.\n\n"
-        "Use /codex for private Codex chat, /new to reset it, or /openrouter to return.\n\n"
+        f"{mode_hint}"
         "💡 *If ever stuck on an incomplete multi-part prompt, send `/restart` to reset the buffer.*",
-        parse_mode="Markdown"
+        parse_mode="Markdown",
+        reply_markup=keyboard
     )
 
 async def restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -527,6 +543,9 @@ async def restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.lstrip()
+    if text.strip() in MODE_BUTTONS:
+        await codex_command(update, context)
+        return
     if (codex_chat.enabled and is_codex_owner(update)
             and not text.startswith(("[MODEL:", "[PART "))):
         context.application.create_task(send_codex_reply(update, text), update=update)
