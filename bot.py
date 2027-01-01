@@ -9,12 +9,13 @@
 #   before sending the full combined prompt to the AI model.
 # - Supports both explicit markers ([PART 1/3]) and silence debounce (1.2s).
 # - Dynamic model routing via [MODEL:vendor/model] tags with fallback models.
-# - Returns raw error messages directly so client-side (api_server / ask_ai)
-#   can log, inspect, and handle retries locally.
+# - Reports concise failure details in Telegram.
 # - User authorization via ALLOWED_USER_ID.
 
 import os
-import logging
+import math
+import time
+from email.utils import parsedate_to_datetime
 import re
 import asyncio
 import threading
@@ -22,12 +23,10 @@ from typing import Dict, Optional
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from telegram import Update
 from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, filters
-from openai import APIStatusError, AsyncOpenAI
-
-logger = logging.getLogger(__name__)
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 # --- Bot Version ---
-BOT_VERSION = os.getenv("BOT_VERSION", "v1.2.3")
+BOT_VERSION = os.getenv("BOT_VERSION", "v1.2.4")
 
 # --- 1. Dummy HTTP Server for Render Port Check ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -56,7 +55,7 @@ ai_client = AsyncOpenAI(
     base_url="https://openrouter.ai/api/v1",
     api_key=OPENROUTER_API_KEY,
     timeout=180.0,
-    max_retries=3
+    max_retries=0
 )
 
 def is_authorized(user_id: int) -> bool:
@@ -216,11 +215,26 @@ aggregator = MessageAggregator(debounce_delay=1.2)
 
 # --- 4. OpenRouter Query & Response Delivery ---
 
+def retry_delay(headers, attempt: int) -> int:
+    """Respect a server-specified delay or use exponential backoff."""
+    retry_after = headers.get("Retry-After")
+    try:
+        if retry_after:
+            if retry_after.isdecimal():
+                return int(retry_after)
+            return max(0, math.ceil(parsedate_to_datetime(retry_after).timestamp() - time.time()))
+        reset = headers.get("X-RateLimit-Reset")
+        if reset:
+            return max(0, math.ceil(int(reset) / 1000 - time.time()))
+    except (ValueError, OverflowError, OSError):
+        pass
+    return 5 * 2 ** (attempt - 1)
+
+
 async def process_ai_request(user_text: str, status_msg, update: Update):
     """
     Send the unified, assembled prompt to OpenRouter and deliver the response.
-    Returns every error message as it is so the client (api_server / ask_ai)
-    can log, inspect, and handle retries locally.
+    Report failures without exposing raw provider responses.
     """
     if not status_msg:
         try:
@@ -247,23 +261,24 @@ async def process_ai_request(user_text: str, status_msg, update: Update):
         if selected_model == "deepseek/deepseek-r1:free":
             selected_model = "openrouter/free"
 
-        # Fallback candidates (OpenRouter enforces max 3 models total)
+        # Use one model per attempt so each failure identifies the requested model.
         fallback_pool = [
             "openrouter/free",
-            "meta-llama/llama-3.3-70b-instruct:free",
-            "google/gemini-2.0-flash-exp:free"
+            "google/gemma-4-26b-a4b-it:free",
+            "google/gemma-4-31b-it:free"
         ]
-        fallbacks = [m for m in fallback_pool if m != selected_model][:2]
+        models = [selected_model] + [m for m in fallback_pool if m != selected_model][:2]
 
         reply = None
-        max_attempts = 3
-        current_model = selected_model
+        failures = []
+        max_attempts = len(models)
 
-        for attempt in range(1, max_attempts + 1):
+        for attempt, current_model in enumerate(models, 1):
+            model_label = current_model[:200]
+            delay = 1
             try:
                 response = await ai_client.chat.completions.create(
                     model=current_model,
-                    extra_body={"models": fallbacks} if fallbacks else {},
                     messages=[{"role": "user", "content": user_text}],
                     stream=False
                 )
@@ -304,32 +319,35 @@ async def process_ai_request(user_text: str, status_msg, update: Update):
                 failure = "safety_only" if msg.content and re.search(
                     r"(?:User|Response) Safety:", msg.content, re.IGNORECASE
                 ) else "empty_response"
-                logger.warning(
-                    "OpenRouter attempt=%d model=%r returned_model=%r failure=%s finish_reason=%r",
-                    attempt, current_model, response.model, failure, response.choices[0].finish_reason
-                )
+                failures.append(f"{model_label}: {failure}")
+            except APIStatusError as exc:
+                status = exc.status_code
+                detail = f"HTTP {status} ({type(exc).__name__})"
+                if status == 429:
+                    delay = retry_delay(exc.response.headers, attempt)
+                    detail += f" — rate limit. Wait {delay}s before retrying."
+                failures.append(f"{model_label}: {detail}")
+                if status in (400, 401, 402, 403) or delay > 30:
+                    break
+            except APIConnectionError as exc:
+                failures.append(f"{model_label}: {type(exc).__name__}")
+                delay = 2 ** attempt
+            except Exception as exc:
+                failures.append(f"{model_label}: {type(exc).__name__}")
+                break
 
-            except Exception as e:
-                status = e.status_code if isinstance(e, APIStatusError) else None
-                logger.warning(
-                    "OpenRouter attempt=%d model=%r error=%s http_status=%s",
-                    attempt, current_model, type(e).__name__, status
-                )
-
-            # If empty response, stub, or exception: automatically retry sending query again!
             if attempt < max_attempts:
                 if status_msg:
                     try:
-                        await status_msg.edit_text(f"Thinking (retrying {attempt + 1}/{max_attempts})...")
+                        await status_msg.edit_text(
+                            f"{failures[-1]}\nRetrying {attempt + 1}/{max_attempts} in {delay}s..."
+                        )
                     except Exception:
                         pass
-                await asyncio.sleep(1.2)
-                # On final retry attempt, rotate to a reliable fallback candidate
-                if attempt == 2 and fallbacks:
-                    current_model = fallbacks[0]
+                await asyncio.sleep(delay)
 
         if not reply:
-            reply = "No response generated."
+            reply = "Error processing request — OpenRouter\n" + "\n".join(failures)
 
         # Append version tag so active deployment version is visible in every response
         reply = f"{reply}\n\n[Bot {BOT_VERSION}]"
@@ -350,8 +368,7 @@ async def process_ai_request(user_text: str, status_msg, update: Update):
                 await update.message.reply_text(reply[i:i+4000])
 
     except Exception as e:
-        # Return every error message as it is so local client (api_server / ask_ai) can log and inspect it
-        err_text = f"Error processing request [Bot {BOT_VERSION}]: {e}"
+        err_text = f"Error processing request [Bot {BOT_VERSION}]: {type(e).__name__}"
         if status_msg:
             try:
                 await status_msg.edit_text(err_text)
