@@ -61,8 +61,9 @@ class GeminiChat:
     def __init__(self):
         self.enabled = False
         self.session_id = None
-        self.selected_model = "gemini-4-neon"
-        self.effort = "medium"
+        self.selected_model = None
+        self.effort = None
+        self.models = {}
         self.last_model = None
         self.home = None
         self.login = None
@@ -150,22 +151,57 @@ class GeminiChat:
                 process.kill()
                 await process.wait()
 
+    async def refresh_models(self):
+        """Read exact model slugs from this installation, including effort variants."""
+        try:
+            status, output = await self.run("models")
+        except (OSError, TimeoutError, KeyringBackupError):
+            return False
+        if status:
+            return False
+        models = {}
+        for line in re.sub(r"\x1b\[[0-9;]*m", "", output).splitlines():
+            match = re.search(r"\b(gemini-[a-z0-9.-]+)\b", line)
+            if not match:
+                continue
+            slug = match.group(1)
+            family, _, level = slug.rpartition("-")
+            if level not in ("low", "medium", "high", "xhigh", "max"):
+                family, level = slug, "default"
+            if len(family) <= 48:
+                models.setdefault(family, {})[level] = slug
+        self.models = models
+        return bool(models)
+
+    def select_model(self, family):
+        self.selected_model = family
+        if not family:
+            self.effort = None
+            return
+        choices = self.models[family]
+        if self.effort not in choices:
+            self.effort = "medium" if "medium" in choices else next(iter(choices))
+
     async def query(self, prompt):
-        slug = f"{self.selected_model}-{self.effort or 'medium'}"
+        slug = self.models.get(self.selected_model, {}).get(self.effort)
         args = ["--input-format", "stream-json", "--output-format", "stream-json",
-                "--sandbox", "--mode", "default", "--model", slug]
+                "--sandbox", "--mode", "default"]
+        if slug:
+            args.extend(["--model", slug])
+        elif self.effort:
+            args.extend(["--effort", self.effort])
         if self.session_id:
             args.extend(["--conversation", self.session_id])
         data = json.dumps({"event": "user", "message": {"content": prompt}}).encode() + b"\n"
         try:
             status, output = await self.run(*args, data=data, timeout=120)
-            model = slug
+            model = slug or "Antigravity default"
             for line in output.splitlines():
                 if not line.startswith("{"):
                     continue
                 event = json.loads(line)
                 if event.get("event") == "init":
-                    model = event.get("model") or model
+                    model = event.get("init", {}).get("model") or event.get("model") or model
                 if event.get("event") == "result":
                     result = event["result"]
                     if status == 0 and result.get("response") and result.get("status") != "ERROR":
@@ -176,8 +212,11 @@ class GeminiChat:
                 return "Sign in to Antigravity with /agylogin."
             if "quota" in output.lower() or "rate limit" in output.lower():
                 return "Gemini quota reached. Tap Usage to check reset times."
+            if "invalid model" in output.lower() and (slug or self.effort):
+                self.select_model(None)
+                return await self.query(prompt)
             if "invalid model" in output.lower():
-                return "Model or effort unavailable. Choose a different model or effort."
+                return "Antigravity rejected its default model. Tap Change model to see available choices."
         except KeyringBackupError as exc:
             return str(exc)
         except TimeoutError:

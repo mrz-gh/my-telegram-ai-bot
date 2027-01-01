@@ -33,7 +33,7 @@ from telegram.ext import ApplicationBuilder, CallbackQueryHandler, ContextTypes,
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 # --- Bot Version ---
-BOT_VERSION = os.getenv("BOT_VERSION", "v1.4.3")
+BOT_VERSION = os.getenv("BOT_VERSION", "v1.4.4")
 
 # --- 1. Dummy HTTP Server for Render Port Check ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -615,9 +615,8 @@ MODE_BUTTONS = {
     "🧠 Effort": "/effort",
     "📊 Usage": "/usage",
 }
-EFFORT_LEVELS = {"default": "Default", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high"}
+EFFORT_LEVELS = {"default": "Default", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high", "max": "Max"}
 CODEX_MODELS = ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna")
-GEMINI_MODELS = ("gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium")
 MODE_KEYBOARD = ReplyKeyboardMarkup(
     [list(MODE_BUTTONS)[:3], list(MODE_BUTTONS)[3:5], list(MODE_BUTTONS)[5:]],
     resize_keyboard=True, is_persistent=True
@@ -641,9 +640,10 @@ async def choose_effort(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await callback.answer()
     chat = gemini_chat if provider == "gemini_effort" else codex_chat
-    if chat is gemini_chat and level == "default":
-        level = "medium"
     async with chat.lock:
+        if chat is gemini_chat and chat.selected_model and level not in chat.models.get(chat.selected_model, {}):
+            await callback.edit_message_text("Choose an effort available for this model.")
+            return
         chat.effort = None if level == "default" else level
         name = "Gemini" if chat is gemini_chat else "Codex"
         await callback.edit_message_text(f"{name} reasoning effort: {EFFORT_LEVELS[level]}.")
@@ -653,13 +653,16 @@ async def choose_model(update: Update, context: ContextTypes.DEFAULT_TYPE):
     callback = update.callback_query
     provider, model = callback.data.split(":", 1)
     chat = gemini_chat if provider == "gemini_model" else codex_chat
-    models = GEMINI_MODELS if chat is gemini_chat else CODEX_MODELS
+    models = (*gemini_chat.models, "default") if chat is gemini_chat else CODEX_MODELS
     if not is_codex_owner(update) or model not in models:
         await callback.answer("Selection unavailable.")
         return
     await callback.answer()
     async with chat.lock:
-        chat.selected_model = model
+        if chat is gemini_chat:
+            chat.select_model(None if model == "default" else model)
+        else:
+            chat.selected_model = model
         codex_chat.enabled = chat is codex_chat
         gemini_chat.enabled = chat is gemini_chat
         await callback.edit_message_text(f"Next message will use {model}.")
@@ -692,17 +695,25 @@ async def codex_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await deliver_reply(update, status, await chat.usage())
             return
         if command == "/effort":
+            levels = list(EFFORT_LEVELS)[:-1]
+            if chat is gemini_chat and chat.selected_model:
+                levels = chat.models[chat.selected_model]
             choices = [[InlineKeyboardButton(label, callback_data=f"{name.lower()}_effort:{level}")]
                        for level, label in EFFORT_LEVELS.items()
-                       if chat is codex_chat or level != "default"]
+                       if level in levels]
             await update.message.reply_text(
                 f"Choose reasoning effort for {name}. Supported levels depend on the model.",
                 reply_markup=InlineKeyboardMarkup(choices)
             )
             return
         if command == "/models":
-            choices = [[InlineKeyboardButton(model, callback_data=f"{name.lower()}_model:{model}")]
-                       for model in (GEMINI_MODELS if chat is gemini_chat else CODEX_MODELS)]
+            models = CODEX_MODELS
+            if chat is gemini_chat:
+                await chat.refresh_models()
+                models = ("default", *chat.models)
+            choices = [[InlineKeyboardButton("Antigravity default" if model == "default" else model,
+                                             callback_data=f"{name.lower()}_model:{model}")]
+                       for model in models]
             await update.message.reply_text(
                 f"Choose a {name} model for your next message. Availability depends on your plan.",
                 reply_markup=InlineKeyboardMarkup(choices)
@@ -716,7 +727,7 @@ async def codex_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 message = f"{name} did not record a model name for this session."
             else:
                 message = f"Send a {name} message first, then use /model."
-            message += f"\nSelected for next turn: {chat.selected_model}"
+            message += f"\nSelected for next turn: {chat.selected_model or 'Antigravity default'}"
             message += f"\nReasoning effort: {EFFORT_LEVELS[chat.effort or 'default']}"
             await update.message.reply_text(message, reply_markup=MODE_KEYBOARD)
             return
