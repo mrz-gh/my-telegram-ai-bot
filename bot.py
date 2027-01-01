@@ -13,6 +13,10 @@
 # - User authorization via ALLOWED_USER_ID.
 
 import os
+import json
+import shutil
+import tempfile
+from pathlib import Path
 import math
 import time
 from email.utils import parsedate_to_datetime
@@ -26,7 +30,7 @@ from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, Messa
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 # --- Bot Version ---
-BOT_VERSION = os.getenv("BOT_VERSION", "v1.2.4")
+BOT_VERSION = os.getenv("BOT_VERSION", "v1.3.0")
 
 # --- 1. Dummy HTTP Server for Render Port Check ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -205,7 +209,6 @@ class MessageAggregator:
         if not combined_text.strip():
             return
 
-        # Query model with unified prompt
         await process_ai_request(combined_text, status_msg, last_update)
 
 
@@ -248,137 +251,252 @@ async def process_ai_request(user_text: str, status_msg, update: Update):
             pass
 
     try:
-        # Check if a runtime model was specified via [MODEL:vendor/model] tag
-        selected_model = os.getenv("AI_MODEL", "openrouter/free")
-        if user_text.startswith("[MODEL:") and "]" in user_text:
-            tag, clean_text = user_text.split("]", 1)
-            parsed_model = tag.replace("[MODEL:", "").strip()
-            if parsed_model:
-                selected_model = parsed_model
-            user_text = clean_text.lstrip()
+        reply = await query_openrouter(user_text, status_msg)
+        await deliver_reply(update, status_msg, f"{reply}\n\n[Bot {BOT_VERSION}]")
+    except Exception as e:
+        await deliver_reply(update, status_msg, f"Error processing request [Bot {BOT_VERSION}]: {type(e).__name__}")
 
-        # If deprecated deepseek/deepseek-r1:free is requested, seamlessly route to openrouter/free
-        if selected_model == "deepseek/deepseek-r1:free":
-            selected_model = "openrouter/free"
 
-        # Use one model per attempt so each failure identifies the requested model.
-        fallback_pool = [
-            "openrouter/free",
-            "google/gemma-4-26b-a4b-it:free",
-            "google/gemma-4-31b-it:free"
-        ]
-        models = [selected_model] + [m for m in fallback_pool if m != selected_model][:2]
+async def query_openrouter(user_text: str, status_msg) -> str:
+    # Check if a runtime model was specified via [MODEL:vendor/model] tag
+    selected_model = os.getenv("AI_MODEL", "openrouter/free")
+    if user_text.startswith("[MODEL:") and "]" in user_text:
+        tag, clean_text = user_text.split("]", 1)
+        parsed_model = tag.replace("[MODEL:", "").strip()
+        if parsed_model:
+            selected_model = parsed_model
+        user_text = clean_text.lstrip()
 
-        reply = None
-        failures = []
-        max_attempts = len(models)
+    # If deprecated deepseek/deepseek-r1:free is requested, seamlessly route to openrouter/free
+    if selected_model == "deepseek/deepseek-r1:free":
+        selected_model = "openrouter/free"
 
-        for attempt, current_model in enumerate(models, 1):
-            model_label = current_model[:200]
-            delay = 1
-            try:
-                response = await ai_client.chat.completions.create(
-                    model=current_model,
-                    messages=[{"role": "user", "content": user_text}],
-                    stream=False
-                )
-                msg = response.choices[0].message
-                candidate = msg.content
+    # Use one model per attempt so each failure identifies the requested model.
+    fallback_pool = [
+        "openrouter/free",
+        "google/gemma-4-26b-a4b-it:free",
+        "google/gemma-4-31b-it:free"
+    ]
+    models = [selected_model] + [m for m in fallback_pool if m != selected_model][:2]
 
-                # 1. Handle native tool_calls from OpenRouter models
-                if not candidate and getattr(msg, "tool_calls", None):
-                    calls = []
-                    for tc in msg.tool_calls:
-                        fn_name = tc.function.name
-                        args_raw = tc.function.arguments
-                        calls.append(f"{fn_name}({args_raw})")
-                    candidate = f"<|tool_call_start|>[{', '.join(calls)}]<|tool_call_end|>"
+    reply = None
+    failures = []
+    max_attempts = len(models)
 
-                # 2. Handle reasoning models (DeepSeek-R1) returning thought stream
-                if not candidate:
-                    reasoning = getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None)
-                    if not reasoning and hasattr(msg, "model_extra") and isinstance(msg.model_extra, dict):
-                        reasoning = msg.model_extra.get("reasoning") or msg.model_extra.get("reasoning_content")
-                    if reasoning:
-                        candidate = reasoning
+    for attempt, current_model in enumerate(models, 1):
+        model_label = current_model[:200]
+        delay = 1
+        try:
+            response = await ai_client.chat.completions.create(
+                model=current_model,
+                messages=[{"role": "user", "content": user_text}],
+                stream=False
+            )
+            msg = response.choices[0].message
+            candidate = msg.content
 
-                # 3. Strip safety evaluation boilerplate if returned by upstream model
-                if candidate:
-                    candidate = re.sub(
-                        r"^(?:User Safety:\s*\w+\s*\n*|Response Safety:\s*\w+\s*\n*)+",
-                        "",
-                        candidate.strip(),
-                        flags=re.IGNORECASE
-                    ).strip()
+            # 1. Handle native tool_calls from OpenRouter models
+            if not candidate and getattr(msg, "tool_calls", None):
+                calls = []
+                for tc in msg.tool_calls:
+                    fn_name = tc.function.name
+                    args_raw = tc.function.arguments
+                    calls.append(f"{fn_name}({args_raw})")
+                candidate = f"<|tool_call_start|>[{', '.join(calls)}]<|tool_call_end|>"
 
-                # 4. Check if valid response (not empty, not safety stub)
-                is_stub = bool(re.match(r"^(?:User Safety:\s*\w+|Response Safety:\s*\w+)+$", candidate.strip(), re.IGNORECASE)) if candidate else False
-                if candidate and not is_stub:
-                    reply = candidate
-                    break
-                failure = "safety_only" if msg.content and re.search(
-                    r"(?:User|Response) Safety:", msg.content, re.IGNORECASE
-                ) else "empty_response"
-                failures.append(f"{model_label}: {failure}")
-            except APIStatusError as exc:
-                status = exc.status_code
-                detail = f"HTTP {status} ({type(exc).__name__})"
-                if status == 429:
-                    delay = retry_delay(exc.response.headers, attempt)
-                    detail += f" — rate limit. Wait {delay}s before retrying."
-                failures.append(f"{model_label}: {detail}")
-                if status in (400, 401, 402, 403) or delay > 30:
-                    break
-            except APIConnectionError as exc:
-                failures.append(f"{model_label}: {type(exc).__name__}")
-                delay = 2 ** attempt
-            except Exception as exc:
-                failures.append(f"{model_label}: {type(exc).__name__}")
+            # 2. Handle reasoning models (DeepSeek-R1) returning thought stream
+            if not candidate:
+                reasoning = getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None)
+                if not reasoning and hasattr(msg, "model_extra") and isinstance(msg.model_extra, dict):
+                    reasoning = msg.model_extra.get("reasoning") or msg.model_extra.get("reasoning_content")
+                if reasoning:
+                    candidate = reasoning
+
+            # 3. Strip safety evaluation boilerplate if returned by upstream model
+            if candidate:
+                candidate = re.sub(
+                    r"^(?:User Safety:\s*\w+\s*\n*|Response Safety:\s*\w+\s*\n*)+",
+                    "",
+                    candidate.strip(),
+                    flags=re.IGNORECASE
+                ).strip()
+
+            # 4. Check if valid response (not empty, not safety stub)
+            is_stub = bool(re.match(r"^(?:User Safety:\s*\w+|Response Safety:\s*\w+)+$", candidate.strip(), re.IGNORECASE)) if candidate else False
+            if candidate and not is_stub:
+                reply = candidate
                 break
+            failure = "safety_only" if msg.content and re.search(
+                r"(?:User|Response) Safety:", msg.content, re.IGNORECASE
+            ) else "empty_response"
+            failures.append(f"{model_label}: {failure}")
+        except APIStatusError as exc:
+            status = exc.status_code
+            detail = f"HTTP {status} ({type(exc).__name__})"
+            if status == 429:
+                delay = retry_delay(exc.response.headers, attempt)
+                detail += f" — rate limit. Wait {delay}s before retrying."
+            failures.append(f"{model_label}: {detail}")
+            if status in (400, 401, 402, 403) or delay > 30:
+                break
+        except APIConnectionError as exc:
+            failures.append(f"{model_label}: {type(exc).__name__}")
+            delay = 2 ** attempt
+        except Exception as exc:
+            failures.append(f"{model_label}: {type(exc).__name__}")
+            break
 
-            if attempt < max_attempts:
-                if status_msg:
-                    try:
-                        await status_msg.edit_text(
-                            f"{failures[-1]}\nRetrying {attempt + 1}/{max_attempts} in {delay}s..."
-                        )
-                    except Exception:
-                        pass
-                await asyncio.sleep(delay)
-
-        if not reply:
-            reply = "Error processing request — OpenRouter\n" + "\n".join(failures)
-
-        # Append version tag so active deployment version is visible in every response
-        reply = f"{reply}\n\n[Bot {BOT_VERSION}]"
-
-        # Send response back to user
-        if len(reply) <= 4000:
-            if status_msg:
-                await status_msg.edit_text(reply)
-            else:
-                await update.message.reply_text(reply)
-        else:
+        if attempt < max_attempts:
             if status_msg:
                 try:
-                    await status_msg.delete()
+                    await status_msg.edit_text(
+                        f"{failures[-1]}\nRetrying {attempt + 1}/{max_attempts} in {delay}s..."
+                    )
                 except Exception:
                     pass
-            for i in range(0, len(reply), 4000):
-                await update.message.reply_text(reply[i:i+4000])
+            await asyncio.sleep(delay)
 
-    except Exception as e:
-        err_text = f"Error processing request [Bot {BOT_VERSION}]: {type(e).__name__}"
-        if status_msg:
+    if not reply:
+        reply = "Error processing request — OpenRouter\n" + "\n".join(failures)
+
+    return reply
+
+
+async def deliver_reply(update: Update, status_msg, reply: str):
+    for offset in range(0, len(reply), 4000):
+        chunk = reply[offset:offset + 4000]
+        if offset == 0 and status_msg:
             try:
-                await status_msg.edit_text(err_text)
+                await status_msg.edit_text(chunk)
+                continue
             except Exception:
-                await update.message.reply_text(err_text)
-        else:
-            await update.message.reply_text(err_text)
+                pass
+        await update.message.reply_text(chunk)
 
 
-# --- 5. Telegram Handlers ---
+# --- 5. Private Codex chat ---
+
+class CodexChat:
+    def __init__(self):
+        self.enabled = False
+        self.session_id = None
+        self.lock = asyncio.Lock()
+        self.home = None
+
+    def prepare_home(self):
+        if self.home is None:
+            self.home = tempfile.TemporaryDirectory(prefix="telegram-codex-")
+            config = Path(self.home.name) / ".codex" / "config.toml"
+            config.parent.mkdir(mode=0o700)
+            config.write_text(
+                'sandbox_mode = "read-only"\ncli_auth_credentials_store = "file"\n'
+                '[features]\nshell_tool = false\nunified_exec = false\n',
+                encoding="utf-8"
+            )
+        home = Path(self.home.name)
+        auth = home / ".codex" / "auth.json"
+        if not auth.exists():
+            secret = Path("/etc/secrets/codex-auth.json")
+            if not secret.is_file():
+                raise FileNotFoundError("Missing Codex login")
+            shutil.copyfile(secret, auth)
+            auth.chmod(0o600)
+        workspace = home / "chat"
+        workspace.mkdir(exist_ok=True)
+        return workspace
+
+    async def query(self, prompt: str) -> str:
+        try:
+            workspace = self.prepare_home()
+        except OSError:
+            return "Codex login unavailable. Check the codex-auth.json secret file on Render."
+
+        binary = Path(__file__).resolve().parent / "node_modules" / ".bin" / "codex"
+        args = [str(binary), "exec", "--json", "--skip-git-repo-check"]
+        if self.session_id:
+            args.extend(["resume", self.session_id])
+        args.append("-")
+        # Keep Telegram and OpenRouter credentials out of the CLI environment.
+        env = {"HOME": str(workspace.parent), "CODEX_HOME": str(workspace.parent / ".codex"),
+               "PATH": os.environ["PATH"], "LANG": "C.UTF-8"}
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *args, cwd=workspace, env=env, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+        except OSError:
+            return "Codex CLI unavailable. Check the Render build command."
+        try:
+            output, errors = await asyncio.wait_for(process.communicate(prompt.encode()), 120)
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return "Codex timed out after 120 seconds. Try a shorter request."
+
+        answer = None
+        session_id = self.session_id
+        for line in output.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("type") == "thread.started":
+                session_id = event["thread_id"]
+            if event.get("type") == "item.completed":
+                item = event["item"]
+                if item.get("type") == "agent_message":
+                    answer = item.get("text")
+        if process.returncode == 0 and answer:
+            self.session_id = session_id
+            return answer
+        # Avoid sending raw diagnostics, which can include credentials.
+        diagnostic = (output + errors).lower()
+        if b"401" in diagnostic or b"refresh token" in diagnostic or b"unauthorized" in diagnostic:
+            return "Codex sign-in expired. Refresh the Render codex-auth.json secret."
+        if b"429" in diagnostic or b"usage limit" in diagnostic:
+            return "Codex usage limit reached. Check your ChatGPT Codex usage."
+        return "Codex couldn’t complete this request. Try /new to start a fresh conversation."
+
+
+codex_chat = CodexChat()
+
+
+def is_codex_owner(update: Update) -> bool:
+    return (ALLOWED_USER_ID > 0 and update.effective_user.id == ALLOWED_USER_ID
+            and update.effective_chat.type == "private")
+
+
+async def codex_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_codex_owner(update):
+        await update.message.reply_text("Codex requires a private chat and a matching ALLOWED_USER_ID.")
+        return
+    command, _, prompt = update.message.text.partition(" ")
+    command = command.split("@")[0].lower()
+    async with codex_chat.lock:
+        if command == "/openrouter":
+            codex_chat.enabled = False
+            await update.message.reply_text("OpenRouter mode. Send /codex to switch back.")
+            return
+        codex_chat.enabled = True
+        if command == "/new":
+            codex_chat.session_id = None
+        if not prompt.strip():
+            await update.message.reply_text("Codex mode. Send a message, /new for a fresh chat, or /openrouter to switch back.")
+            return
+        context.application.create_task(send_codex_reply(update, prompt.strip()), update=update)
+
+
+async def send_codex_reply(update: Update, prompt: str):
+    status = await update.message.reply_text("Codex is thinking...")
+    async with codex_chat.lock:
+        reply = await codex_chat.query(prompt)
+    await deliver_reply(update, status, reply)
+
+
+# --- 6. Telegram Handlers ---
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -389,6 +507,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"👋 **Bot connected!** [Bot `{BOT_VERSION}`]\n\n"
         "Send me any prompt to begin. Multi-part prompts are buffered until all parts arrive.\n\n"
+        "Use /codex for private Codex chat, /new to reset it, or /openrouter to return.\n\n"
         "💡 *If ever stuck on an incomplete multi-part prompt, send `/restart` to reset the buffer.*",
         parse_mode="Markdown"
     )
@@ -407,7 +526,11 @@ async def restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Feed incoming message to the aggregator."""
+    text = update.message.text.lstrip()
+    if (codex_chat.enabled and is_codex_owner(update)
+            and not text.startswith(("[MODEL:", "[PART "))):
+        context.application.create_task(send_codex_reply(update, text), update=update)
+        return
     await aggregator.handle_incoming(update, context)
 
 
@@ -420,5 +543,6 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("restart", restart))
     app.add_handler(CommandHandler("reset", restart))
+    app.add_handler(CommandHandler(["codex", "openrouter", "new"], codex_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.run_polling()
