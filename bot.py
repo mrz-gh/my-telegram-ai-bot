@@ -24,29 +24,64 @@ from email.utils import parsedate_to_datetime
 import re
 import asyncio
 import threading
+from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Dict, Optional
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from agy import LOGIN_PAGE, gemini_chat
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
 from telegram.ext import ApplicationBuilder, CallbackQueryHandler, ContextTypes, CommandHandler, MessageHandler, filters
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 # --- Bot Version ---
-BOT_VERSION = os.getenv("BOT_VERSION", "v1.3.6")
+BOT_VERSION = os.getenv("BOT_VERSION", "v1.4.1")
 
 # --- 1. Dummy HTTP Server for Render Port Check ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/agy-login":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'none'")
+            self.end_headers()
+            self.wfile.write(LOGIN_PAGE.encode())
+            return
         self.send_response(200)
         self.send_header("Content-type", "text/plain")
         self.end_headers()
         self.wfile.write(f"Bot is alive! [Bot {BOT_VERSION}]".encode("utf-8"))
+
+    def do_POST(self):
+        login = gemini_chat.login
+        if self.path != "/agy-login" or not login or self.headers.get("Content-Type") != "application/json":
+            self.send_error(404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            if not 0 < length <= 4096:
+                raise ValueError
+            self.connection.settimeout(10)
+            body = json.loads(self.rfile.read(length))
+            token, code = body["token"], body["code"]
+            if not isinstance(token, str) or not token.isascii() or not isinstance(code, str):
+                raise ValueError
+            task = asyncio.run_coroutine_threadsafe(gemini_chat.exchange(token, code), login[2])
+            result = task.result(timeout=55)
+        except (ValueError, KeyError, TypeError, OSError, FutureTimeout):
+            result = {"message": "Sign-in failed. Request a new link with /agylogin."}
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(json.dumps(result).encode())
 
     def log_message(self, format, *args):
         return
 
 def run_dummy_server():
     port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthCheckHandler)
     server.serve_forever()
 
 # --- 2. Environment Variables & Security ---
@@ -575,15 +610,16 @@ class CodexChat:
 
 codex_chat = CodexChat()
 MODE_BUTTONS = {
-    "🤖 Codex": "/codex", "🌐 OpenRouter": "/openrouter",
+    "🤖 Codex": "/codex", "✨ Gemini": "/gemini", "🌐 OpenRouter": "/openrouter",
     "🔎 Model": "/model", "⚙️ Change model": "/models", "🆕 New chat": "/new",
     "🧠 Effort": "/effort",
     "📊 Usage": "/usage",
 }
 EFFORT_LEVELS = {"default": "Default", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high"}
 CODEX_MODELS = ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna")
+GEMINI_MODELS = ("gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium")
 MODE_KEYBOARD = ReplyKeyboardMarkup(
-    [list(MODE_BUTTONS)[:2], list(MODE_BUTTONS)[2:4], list(MODE_BUTTONS)[4:]],
+    [list(MODE_BUTTONS)[:3], list(MODE_BUTTONS)[3:5], list(MODE_BUTTONS)[5:]],
     resize_keyboard=True, is_persistent=True
 )
 
@@ -599,89 +635,109 @@ def mode_keyboard(update: Update):
 
 async def choose_effort(update: Update, context: ContextTypes.DEFAULT_TYPE):
     callback = update.callback_query
-    level = callback.data.removeprefix("codex_effort:")
+    provider, level = callback.data.split(":", 1)
     if not is_codex_owner(update) or level not in EFFORT_LEVELS:
         await callback.answer("Selection unavailable.")
         return
     await callback.answer()
-    async with codex_chat.lock:
-        codex_chat.effort = None if level == "default" else level
-        await callback.edit_message_text(f"Codex reasoning effort: {EFFORT_LEVELS[level]}.")
+    chat = gemini_chat if provider == "gemini_effort" else codex_chat
+    if chat is gemini_chat and level == "default":
+        level = "medium"
+    async with chat.lock:
+        chat.effort = None if level == "default" else level
+        name = "Gemini" if chat is gemini_chat else "Codex"
+        await callback.edit_message_text(f"{name} reasoning effort: {EFFORT_LEVELS[level]}.")
 
 
 async def choose_model(update: Update, context: ContextTypes.DEFAULT_TYPE):
     callback = update.callback_query
-    model = callback.data.removeprefix("codex_model:")
-    if not is_codex_owner(update) or model not in CODEX_MODELS:
+    provider, model = callback.data.split(":", 1)
+    chat = gemini_chat if provider == "gemini_model" else codex_chat
+    models = GEMINI_MODELS if chat is gemini_chat else CODEX_MODELS
+    if not is_codex_owner(update) or model not in models:
         await callback.answer("Selection unavailable.")
         return
     await callback.answer()
-    async with codex_chat.lock:
-        codex_chat.selected_model = model
-        codex_chat.enabled = True
-        await callback.edit_message_text(f"Codex mode. Next message will use {model}.")
+    async with chat.lock:
+        chat.selected_model = model
+        codex_chat.enabled = chat is codex_chat
+        gemini_chat.enabled = chat is gemini_chat
+        await callback.edit_message_text(f"Next message will use {model}.")
 
 
 async def codex_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_codex_owner(update):
-        await update.message.reply_text("Codex requires a private chat and a matching ALLOWED_USER_ID.")
+        await update.message.reply_text("This requires a private chat and a matching ALLOWED_USER_ID.")
         return
     text = update.message.text.strip()
     command, _, prompt = MODE_BUTTONS.get(text, text).partition(" ")
     command = command.split("@")[0].lower()
-    async with codex_chat.lock:
+    if command == "/agylogin":
+        async with gemini_chat.lock:
+            await gemini_chat.cancel_login()
+            await update.message.reply_text(await gemini_chat.login_link(), disable_web_page_preview=True)
+        return
+    if command == "/openrouter":
+        codex_chat.enabled = gemini_chat.enabled = False
+        await update.message.reply_text("OpenRouter mode. Send your next message.", reply_markup=MODE_KEYBOARD)
+        return
+    if command in ("/codex", "/gemini"):
+        codex_chat.enabled = command == "/codex"
+        gemini_chat.enabled = command == "/gemini"
+    chat = gemini_chat if gemini_chat.enabled else codex_chat
+    name = "Gemini" if chat is gemini_chat else "Codex"
+    async with chat.lock:
         if command == "/usage":
-            status = await update.message.reply_text("Checking Codex usage...", reply_markup=MODE_KEYBOARD)
-            await deliver_reply(update, status, await codex_chat.usage())
+            status = await update.message.reply_text(f"Checking {name} usage...", reply_markup=MODE_KEYBOARD)
+            await deliver_reply(update, status, await chat.usage())
             return
         if command == "/effort":
-            choices = [[InlineKeyboardButton(label, callback_data=f"codex_effort:{level}")]
-                       for level, label in EFFORT_LEVELS.items()]
+            choices = [[InlineKeyboardButton(label, callback_data=f"{name.lower()}_effort:{level}")]
+                       for level, label in EFFORT_LEVELS.items()
+                       if chat is codex_chat or level != "default"]
             await update.message.reply_text(
-                "Choose reasoning effort for Codex. Supported levels depend on the model.",
+                f"Choose reasoning effort for {name}. Supported levels depend on the model.",
                 reply_markup=InlineKeyboardMarkup(choices)
             )
             return
         if command == "/models":
-            choices = [[InlineKeyboardButton(model, callback_data=f"codex_model:{model}")]
-                       for model in CODEX_MODELS]
+            choices = [[InlineKeyboardButton(model, callback_data=f"{name.lower()}_model:{model}")]
+                       for model in (GEMINI_MODELS if chat is gemini_chat else CODEX_MODELS)]
             await update.message.reply_text(
-                "Choose a Codex model for your next message. Availability depends on your plan.",
+                f"Choose a {name} model for your next message. Availability depends on your plan.",
                 reply_markup=InlineKeyboardMarkup(choices)
             )
             return
         if command == "/model":
-            model = await asyncio.to_thread(codex_chat.session_model)
+            model = gemini_chat.last_model if chat is gemini_chat else await asyncio.to_thread(codex_chat.session_model)
             if model:
-                message = f"Last Codex model: {model}"
-            elif codex_chat.session_id:
-                message = "Codex did not record a model name for this session."
+                message = f"Last {name} model: {model}"
+            elif chat.session_id:
+                message = f"{name} did not record a model name for this session."
             else:
-                message = "Send a Codex message first, then use /model."
-            if codex_chat.selected_model:
-                message += f"\nSelected for next turn: {codex_chat.selected_model}"
-            message += f"\nReasoning effort: {EFFORT_LEVELS[codex_chat.effort or 'default']}"
+                message = f"Send a {name} message first, then use /model."
+            message += f"\nSelected for next turn: {chat.selected_model}"
+            message += f"\nReasoning effort: {EFFORT_LEVELS[chat.effort or 'default']}"
             await update.message.reply_text(message, reply_markup=MODE_KEYBOARD)
             return
-        if command == "/openrouter":
-            codex_chat.enabled = False
-            await update.message.reply_text("OpenRouter mode. Send your next message.", reply_markup=MODE_KEYBOARD)
-            return
-        codex_chat.enabled = True
+        chat.enabled = True
         if command == "/new":
-            codex_chat.session_id = None
+            chat.session_id = None
+            if chat is gemini_chat:
+                chat.last_model = None
         if not prompt.strip():
             await update.message.reply_text(
-                "Codex mode. Send a message or use /new for a fresh chat.", reply_markup=MODE_KEYBOARD
+                f"{name} mode. Send a message or use /new for a fresh chat.", reply_markup=MODE_KEYBOARD
             )
             return
-        context.application.create_task(send_codex_reply(update, prompt.strip()), update=update)
+        context.application.create_task(send_agent_reply(update, prompt.strip(), chat), update=update)
 
 
-async def send_codex_reply(update: Update, prompt: str):
-    status = await update.message.reply_text("Codex is thinking...", reply_markup=MODE_KEYBOARD)
-    async with codex_chat.lock:
-        reply = await codex_chat.query(prompt)
+async def send_agent_reply(update: Update, prompt: str, chat):
+    name = "Gemini" if chat is gemini_chat else "Codex"
+    status = await update.message.reply_text(f"{name} is thinking...", reply_markup=MODE_KEYBOARD)
+    async with chat.lock:
+        reply = await chat.query(prompt)
     await deliver_reply(update, status, reply)
 
 
@@ -722,9 +778,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text.strip() in MODE_BUTTONS:
         await codex_command(update, context)
         return
-    if (codex_chat.enabled and is_codex_owner(update)
+    if ((codex_chat.enabled or gemini_chat.enabled) and is_codex_owner(update)
             and not text.startswith(("[MODEL:", "[PART "))):
-        context.application.create_task(send_codex_reply(update, text), update=update)
+        chat = gemini_chat if gemini_chat.enabled else codex_chat
+        context.application.create_task(send_agent_reply(update, text, chat), update=update)
         return
     await aggregator.handle_incoming(update, context)
 
@@ -738,8 +795,8 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("restart", restart))
     app.add_handler(CommandHandler("reset", restart))
-    app.add_handler(CommandHandler(["codex", "openrouter", "new", "model", "models", "effort", "usage"], codex_command))
-    app.add_handler(CallbackQueryHandler(choose_effort, pattern=r"^codex_effort:"))
-    app.add_handler(CallbackQueryHandler(choose_model, pattern=r"^codex_model:"))
+    app.add_handler(CommandHandler(["codex", "gemini", "agylogin", "openrouter", "new", "model", "models", "effort", "usage"], codex_command))
+    app.add_handler(CallbackQueryHandler(choose_effort, pattern=r"^(codex|gemini)_effort:"))
+    app.add_handler(CallbackQueryHandler(choose_model, pattern=r"^(codex|gemini)_model:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.run_polling()
