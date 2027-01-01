@@ -19,6 +19,7 @@ import tempfile
 from pathlib import Path
 import math
 import time
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import re
 import asyncio
@@ -30,7 +31,7 @@ from telegram.ext import ApplicationBuilder, CallbackQueryHandler, ContextTypes,
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 # --- Bot Version ---
-BOT_VERSION = os.getenv("BOT_VERSION", "v1.3.4")
+BOT_VERSION = os.getenv("BOT_VERSION", "v1.3.6")
 
 # --- 1. Dummy HTTP Server for Render Port Check ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -378,12 +379,50 @@ async def deliver_reply(update: Update, status_msg, reply: str):
 
 # --- 5. Private Codex chat ---
 
+def format_usage(result: dict) -> str:
+    """Display only the account's reported usage windows and reset times."""
+    limits = result.get("rateLimitsByLimitId") or {"codex": result.get("rateLimits")}
+    sections = []
+    now = time.time()
+    for key, snapshot in limits.items():
+        if not snapshot:
+            continue
+        lines = []
+        for field in ("primary", "secondary"):
+            window = snapshot.get(field)
+            if not window or window.get("usedPercent") is None:
+                continue
+            minutes = window.get("windowDurationMins")
+            label = field.capitalize()
+            if minutes:
+                label = f"{minutes} min"
+                if minutes % 1440 == 0:
+                    label = f"{minutes // 1440}d"
+                elif minutes % 60 == 0:
+                    label = f"{minutes // 60}h"
+            remaining = max(0, min(100, 100 - window["usedPercent"]))
+            lines.append(f"{label} · {remaining:g}% remaining")
+            reset = window.get("resetsAt")
+            if reset is not None:
+                stamp = datetime.fromtimestamp(reset, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                wait = max(0, math.ceil((reset - now) / 60))
+                hours, mins = divmod(wait, 60)
+                countdown = f"in {hours}h {mins}m" if wait else "due now"
+                lines.append(f"Reset {countdown} · {stamp}")
+            else:
+                lines.append("Reset time unavailable")
+        if lines:
+            name = snapshot.get("limitName") or snapshot.get("limitId") or key
+            sections.append(f"{name}\n" + "\n".join(lines))
+    return "\n\n".join(sections) or "Codex did not report any usage limits for this account."
+
+
 class CodexChat:
     def __init__(self):
         self.enabled = False
         self.session_id = None
-        self.selected_model = None
-        self.effort = None
+        self.selected_model = "gpt-6.2-sol"
+        self.effort = "medium"
         self.lock = asyncio.Lock()
         self.home = None
 
@@ -434,14 +473,58 @@ class CodexChat:
             return None
         return model if isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,128}", model) else None
 
-    async def query(self, prompt: str) -> str:
-        try:
-            workspace = self.prepare_home()
-        except OSError:
-            return "Codex login unavailable. Check the codex-auth.json secret file on Render."
-
+    async def launch(self, *args):
+        workspace = self.prepare_home()
         binary = Path(__file__).resolve().parent / "node_modules" / ".bin" / "codex"
-        args = [str(binary), "exec", "--json", "--skip-git-repo-check"]
+        # Keep Telegram and OpenRouter credentials out of the CLI environment.
+        env = {"HOME": str(workspace.parent), "CODEX_HOME": str(workspace.parent / ".codex"),
+               "PATH": os.environ["PATH"], "LANG": "C.UTF-8"}
+        return await asyncio.create_subprocess_exec(
+            str(binary), *args, cwd=workspace, env=env, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+
+    async def usage(self) -> str:
+        try:
+            process = await self.launch("app-server", "--listen", "stdio://")
+        except OSError:
+            return "Codex unavailable. Check the CLI installation and codex-auth.json on Render."
+
+        async def read_limits():
+            requests = [
+                {"id": 1, "method": "initialize", "params": {
+                    "clientInfo": {"name": "telegram_ai_bridge", "version": BOT_VERSION}
+                }},
+                {"method": "initialized"},
+                {"id": 2, "method": "account/rateLimits/read"},
+            ]
+            for request in requests:
+                process.stdin.write(json.dumps(request).encode() + b"\n")
+                await process.stdin.drain()
+                if "id" not in request:
+                    continue
+                while True:
+                    line = await process.stdout.readline()
+                    if not line:
+                        raise EOFError
+                    response = json.loads(line)
+                    if response.get("id") == request["id"]:
+                        break
+                if "error" in response:
+                    return "Codex could not read usage. Check your ChatGPT sign-in and try again."
+            return format_usage(response["result"])
+
+        try:
+            return await asyncio.wait_for(read_limits(), 20)
+        except (OSError, EOFError, ValueError, KeyError, TypeError, OverflowError):
+            return "Codex usage unavailable. Try again later."
+        finally:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+
+    async def query(self, prompt: str) -> str:
+        args = ["exec", "--json", "--skip-git-repo-check"]
         if self.session_id:
             args.extend(["resume", self.session_id])
         if self.selected_model:
@@ -449,14 +532,10 @@ class CodexChat:
         if self.effort:
             args.extend(["--effort", self.effort])
         args.append("-")
-        # Keep Telegram and OpenRouter credentials out of the CLI environment.
-        env = {"HOME": str(workspace.parent), "CODEX_HOME": str(workspace.parent / ".codex"),
-               "PATH": os.environ["PATH"], "LANG": "C.UTF-8"}
         try:
-            process = await asyncio.create_subprocess_exec(
-                *args, cwd=workspace, env=env, stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
+            process = await self.launch(*args)
+        except FileNotFoundError:
+            return "Codex unavailable. Check the CLI installation and codex-auth.json on Render."
         except OSError:
             return "Codex CLI unavailable. Check the Render build command."
         try:
@@ -499,6 +578,7 @@ MODE_BUTTONS = {
     "🤖 Codex": "/codex", "🌐 OpenRouter": "/openrouter",
     "🔎 Model": "/model", "⚙️ Change model": "/models", "🆕 New chat": "/new",
     "🧠 Effort": "/effort",
+    "📊 Usage": "/usage",
 }
 EFFORT_LEVELS = {"default": "Default", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high"}
 CODEX_MODELS = ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna")
@@ -550,6 +630,10 @@ async def codex_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     command, _, prompt = MODE_BUTTONS.get(text, text).partition(" ")
     command = command.split("@")[0].lower()
     async with codex_chat.lock:
+        if command == "/usage":
+            status = await update.message.reply_text("Checking Codex usage...", reply_markup=MODE_KEYBOARD)
+            await deliver_reply(update, status, await codex_chat.usage())
+            return
         if command == "/effort":
             choices = [[InlineKeyboardButton(label, callback_data=f"codex_effort:{level}")]
                        for level, label in EFFORT_LEVELS.items()]
@@ -654,7 +738,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("restart", restart))
     app.add_handler(CommandHandler("reset", restart))
-    app.add_handler(CommandHandler(["codex", "openrouter", "new", "model", "models", "effort"], codex_command))
+    app.add_handler(CommandHandler(["codex", "openrouter", "new", "model", "models", "effort", "usage"], codex_command))
     app.add_handler(CallbackQueryHandler(choose_effort, pattern=r"^codex_effort:"))
     app.add_handler(CallbackQueryHandler(choose_model, pattern=r"^codex_model:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
