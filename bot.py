@@ -14,6 +14,7 @@
 # - User authorization via ALLOWED_USER_ID.
 
 import os
+import logging
 import re
 import asyncio
 import threading
@@ -21,7 +22,9 @@ from typing import Dict, Optional
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from telegram import Update
 from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, filters
-from openai import AsyncOpenAI
+from openai import APIStatusError, AsyncOpenAI
+
+logger = logging.getLogger(__name__)
 
 # --- Bot Version ---
 BOT_VERSION = os.getenv("BOT_VERSION", "v1.2.3")
@@ -253,7 +256,6 @@ async def process_ai_request(user_text: str, status_msg, update: Update):
         fallbacks = [m for m in fallback_pool if m != selected_model][:2]
 
         reply = None
-        last_err = None
         max_attempts = 3
         current_model = selected_model
 
@@ -299,9 +301,20 @@ async def process_ai_request(user_text: str, status_msg, update: Update):
                 if candidate and not is_stub:
                     reply = candidate
                     break
+                failure = "safety_only" if msg.content and re.search(
+                    r"(?:User|Response) Safety:", msg.content, re.IGNORECASE
+                ) else "empty_response"
+                logger.warning(
+                    "OpenRouter attempt=%d model=%r returned_model=%r failure=%s finish_reason=%r",
+                    attempt, current_model, response.model, failure, response.choices[0].finish_reason
+                )
 
             except Exception as e:
-                last_err = e
+                status = e.status_code if isinstance(e, APIStatusError) else None
+                logger.warning(
+                    "OpenRouter attempt=%d model=%r error=%s http_status=%s",
+                    attempt, current_model, type(e).__name__, status
+                )
 
             # If empty response, stub, or exception: automatically retry sending query again!
             if attempt < max_attempts:
