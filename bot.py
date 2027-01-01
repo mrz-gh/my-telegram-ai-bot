@@ -25,12 +25,12 @@ import asyncio
 import threading
 from typing import Dict, Optional
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from telegram import ReplyKeyboardMarkup, Update
-from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, filters
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
+from telegram.ext import ApplicationBuilder, CallbackQueryHandler, ContextTypes, CommandHandler, MessageHandler, filters
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 # --- Bot Version ---
-BOT_VERSION = os.getenv("BOT_VERSION", "v1.3.2")
+BOT_VERSION = os.getenv("BOT_VERSION", "v1.3.3")
 
 # --- 1. Dummy HTTP Server for Render Port Check ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -382,6 +382,7 @@ class CodexChat:
     def __init__(self):
         self.enabled = False
         self.session_id = None
+        self.selected_model = None
         self.lock = asyncio.Lock()
         self.home = None
 
@@ -442,6 +443,8 @@ class CodexChat:
         args = [str(binary), "exec", "--json", "--skip-git-repo-check"]
         if self.session_id:
             args.extend(["resume", self.session_id])
+        if self.selected_model:
+            args.extend(["--model", self.selected_model])
         args.append("-")
         # Keep Telegram and OpenRouter credentials out of the CLI environment.
         env = {"HOME": str(workspace.parent), "CODEX_HOME": str(workspace.parent / ".codex"),
@@ -489,9 +492,13 @@ class CodexChat:
 
 
 codex_chat = CodexChat()
-MODE_BUTTONS = {"🤖 Codex": "/codex", "🌐 OpenRouter": "/openrouter"}
+MODE_BUTTONS = {
+    "🤖 Codex": "/codex", "🌐 OpenRouter": "/openrouter",
+    "🔎 Model": "/model", "⚙️ Change model": "/models", "🆕 New chat": "/new",
+}
+CODEX_MODELS = ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna")
 MODE_KEYBOARD = ReplyKeyboardMarkup(
-    [list(MODE_BUTTONS)], resize_keyboard=True, is_persistent=True
+    [list(MODE_BUTTONS)[:2], list(MODE_BUTTONS)[2:]], resize_keyboard=True, is_persistent=True
 )
 
 
@@ -504,6 +511,19 @@ def mode_keyboard(update: Update):
     return MODE_KEYBOARD if is_codex_owner(update) else None
 
 
+async def choose_model(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    callback = update.callback_query
+    model = callback.data.removeprefix("codex_model:")
+    if not is_codex_owner(update) or model not in CODEX_MODELS:
+        await callback.answer("Selection unavailable.")
+        return
+    await callback.answer()
+    async with codex_chat.lock:
+        codex_chat.selected_model = model
+        codex_chat.enabled = True
+        await callback.edit_message_text(f"Codex mode. Next message will use {model}.")
+
+
 async def codex_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_codex_owner(update):
         await update.message.reply_text("Codex requires a private chat and a matching ALLOWED_USER_ID.")
@@ -512,6 +532,14 @@ async def codex_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     command, _, prompt = MODE_BUTTONS.get(text, text).partition(" ")
     command = command.split("@")[0].lower()
     async with codex_chat.lock:
+        if command == "/models":
+            choices = [[InlineKeyboardButton(model, callback_data=f"codex_model:{model}")]
+                       for model in CODEX_MODELS]
+            await update.message.reply_text(
+                "Choose a Codex model for your next message. Availability depends on your plan.",
+                reply_markup=InlineKeyboardMarkup(choices)
+            )
+            return
         if command == "/model":
             model = await asyncio.to_thread(codex_chat.session_model)
             if model:
@@ -520,6 +548,8 @@ async def codex_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 message = "Codex did not record a model name for this session."
             else:
                 message = "Send a Codex message first, then use /model."
+            if codex_chat.selected_model:
+                message += f"\nSelected for next turn: {codex_chat.selected_model}"
             await update.message.reply_text(message, reply_markup=MODE_KEYBOARD)
             return
         if command == "/openrouter":
@@ -553,7 +583,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     keyboard = mode_keyboard(update)
-    mode_hint = "Tap a mode below to switch. Use /model to see the last Codex model or /new for a fresh chat.\n\n" if keyboard else ""
+    mode_hint = "Use the buttons below to switch providers, choose a Codex model, or start a fresh chat.\n\n" if keyboard else ""
     await update.message.reply_text(
         f"👋 **Bot connected!** [Bot `{BOT_VERSION}`]\n\n"
         "Send me any prompt to begin. Multi-part prompts are buffered until all parts arrive.\n\n"
@@ -597,6 +627,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("restart", restart))
     app.add_handler(CommandHandler("reset", restart))
-    app.add_handler(CommandHandler(["codex", "openrouter", "new", "model"], codex_command))
+    app.add_handler(CommandHandler(["codex", "openrouter", "new", "model", "models"], codex_command))
+    app.add_handler(CallbackQueryHandler(choose_model, pattern=r"^codex_model:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.run_polling()
