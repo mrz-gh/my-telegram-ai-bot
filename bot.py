@@ -30,7 +30,7 @@ from telegram.ext import ApplicationBuilder, CallbackQueryHandler, ContextTypes,
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 # --- Bot Version ---
-BOT_VERSION = os.getenv("BOT_VERSION", "v1.3.3")
+BOT_VERSION = os.getenv("BOT_VERSION", "v1.3.4")
 
 # --- 1. Dummy HTTP Server for Render Port Check ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -383,6 +383,7 @@ class CodexChat:
         self.enabled = False
         self.session_id = None
         self.selected_model = None
+        self.effort = None
         self.lock = asyncio.Lock()
         self.home = None
 
@@ -445,6 +446,8 @@ class CodexChat:
             args.extend(["resume", self.session_id])
         if self.selected_model:
             args.extend(["--model", self.selected_model])
+        if self.effort:
+            args.extend(["--effort", self.effort])
         args.append("-")
         # Keep Telegram and OpenRouter credentials out of the CLI environment.
         env = {"HOME": str(workspace.parent), "CODEX_HOME": str(workspace.parent / ".codex"),
@@ -495,10 +498,13 @@ codex_chat = CodexChat()
 MODE_BUTTONS = {
     "🤖 Codex": "/codex", "🌐 OpenRouter": "/openrouter",
     "🔎 Model": "/model", "⚙️ Change model": "/models", "🆕 New chat": "/new",
+    "🧠 Effort": "/effort",
 }
+EFFORT_LEVELS = {"default": "Default", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high"}
 CODEX_MODELS = ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna")
 MODE_KEYBOARD = ReplyKeyboardMarkup(
-    [list(MODE_BUTTONS)[:2], list(MODE_BUTTONS)[2:]], resize_keyboard=True, is_persistent=True
+    [list(MODE_BUTTONS)[:2], list(MODE_BUTTONS)[2:4], list(MODE_BUTTONS)[4:]],
+    resize_keyboard=True, is_persistent=True
 )
 
 
@@ -509,6 +515,18 @@ def is_codex_owner(update: Update) -> bool:
 
 def mode_keyboard(update: Update):
     return MODE_KEYBOARD if is_codex_owner(update) else None
+
+
+async def choose_effort(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    callback = update.callback_query
+    level = callback.data.removeprefix("codex_effort:")
+    if not is_codex_owner(update) or level not in EFFORT_LEVELS:
+        await callback.answer("Selection unavailable.")
+        return
+    await callback.answer()
+    async with codex_chat.lock:
+        codex_chat.effort = None if level == "default" else level
+        await callback.edit_message_text(f"Codex reasoning effort: {EFFORT_LEVELS[level]}.")
 
 
 async def choose_model(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -532,6 +550,14 @@ async def codex_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     command, _, prompt = MODE_BUTTONS.get(text, text).partition(" ")
     command = command.split("@")[0].lower()
     async with codex_chat.lock:
+        if command == "/effort":
+            choices = [[InlineKeyboardButton(label, callback_data=f"codex_effort:{level}")]
+                       for level, label in EFFORT_LEVELS.items()]
+            await update.message.reply_text(
+                "Choose reasoning effort for Codex. Supported levels depend on the model.",
+                reply_markup=InlineKeyboardMarkup(choices)
+            )
+            return
         if command == "/models":
             choices = [[InlineKeyboardButton(model, callback_data=f"codex_model:{model}")]
                        for model in CODEX_MODELS]
@@ -550,6 +576,7 @@ async def codex_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 message = "Send a Codex message first, then use /model."
             if codex_chat.selected_model:
                 message += f"\nSelected for next turn: {codex_chat.selected_model}"
+            message += f"\nReasoning effort: {EFFORT_LEVELS[codex_chat.effort or 'default']}"
             await update.message.reply_text(message, reply_markup=MODE_KEYBOARD)
             return
         if command == "/openrouter":
@@ -627,7 +654,8 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("restart", restart))
     app.add_handler(CommandHandler("reset", restart))
-    app.add_handler(CommandHandler(["codex", "openrouter", "new", "model", "models"], codex_command))
+    app.add_handler(CommandHandler(["codex", "openrouter", "new", "model", "models", "effort"], codex_command))
+    app.add_handler(CallbackQueryHandler(choose_effort, pattern=r"^codex_effort:"))
     app.add_handler(CallbackQueryHandler(choose_model, pattern=r"^codex_model:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.run_polling()
