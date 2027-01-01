@@ -5,7 +5,9 @@ import json
 import os
 import re
 import secrets
+import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import certifi
 import psycopg
@@ -32,16 +34,30 @@ class KeyringBackup:
         self.saved = None
 
     def connect(self):
-        return psycopg.connect(
-            self.url, sslmode="verify-full", sslrootcert=certifi.where(),
-            connect_timeout=10, options="-c statement_timeout=10000"
-        )
+        # A sleeping Neon compute can take longer than the original 10s budget.
+        # For a pooled Neon URL, retry against the same compute's direct endpoint.
+        hostname = urlsplit(self.url).hostname or ""
+        direct = re.fullmatch(r"(ep-[a-z0-9-]+)-pooler(\.[a-z0-9.-]+\.neon\.tech)", hostname)
+        for attempt in range(2):
+            settings = {}
+            if attempt and direct:
+                settings["host"] = direct.group(1) + direct.group(2)
+            try:
+                return psycopg.connect(
+                    self.url, sslmode="verify-full", sslrootcert=certifi.where(),
+                    connect_timeout=20, **settings
+                )
+            except psycopg.OperationalError as exc:
+                if attempt or not re.search(r"timeout|timed out|connection reset|server closed", str(exc), re.I):
+                    raise
+                time.sleep(2)
 
     def restore(self):
         if not self.cipher:
             return
         try:
             with self.connect() as conn:
+                conn.execute("SET LOCAL statement_timeout = '15s'")
                 conn.execute("""CREATE TABLE IF NOT EXISTS agy_keyring (
                     id integer PRIMARY KEY, encrypted bytea NOT NULL
                 )""")
@@ -72,8 +88,10 @@ class KeyringBackup:
                 message = "Neon denied access to the backup table. Check the database role and its permissions."
             elif "certificate" in detail or "ssl" in detail or "channel binding" in detail:
                 message = "Neon TLS verification failed. Check the hostname and connection settings."
+            elif exc.sqlstate == "57014":
+                message = "Neon connected, but the backup query timed out. Check for database locks."
             elif "timeout" in detail or "timed out" in detail:
-                message = "Neon connection timed out. Try /agylogin again after the database wakes up."
+                message = "Neon timed out after two attempts. Check the production branch and try a direct URL from Neon Connect."
             elif "invalid" in detail or "missing" in detail or "could not translate host" in detail:
                 message = "Check AGY_DATABASE_URL. Paste only the complete PostgreSQL URL from Neon Connect."
             else:
@@ -101,6 +119,7 @@ class KeyringBackup:
                 return
             encrypted = self.cipher.encrypt(payload)
             with self.connect() as conn:
+                conn.execute("SET LOCAL statement_timeout = '15s'")
                 # Avoid overwriting a newer login during an overlapping Render deploy.
                 result = conn.execute(
                     """INSERT INTO agy_keyring (id, encrypted) VALUES (1, %s)

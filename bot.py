@@ -33,7 +33,7 @@ from telegram.ext import ApplicationBuilder, CallbackQueryHandler, ContextTypes,
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 # --- Bot Version ---
-BOT_VERSION = os.getenv("BOT_VERSION", "v1.4.2")
+BOT_VERSION = os.getenv("BOT_VERSION", "v1.4.3")
 
 # --- 1. Dummy HTTP Server for Render Port Check ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -67,7 +67,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             if not isinstance(token, str) or not token.isascii() or not isinstance(code, str):
                 raise ValueError
             task = asyncio.run_coroutine_threadsafe(gemini_chat.exchange(token, code), login[2])
-            result = task.result(timeout=55)
+            result = task.result(timeout=105)
         except (ValueError, KeyError, TypeError, OSError, FutureTimeout):
             result = {"message": "Sign-in failed. Request a new link with /agylogin."}
         self.send_response(200)
